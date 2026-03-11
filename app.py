@@ -8,19 +8,25 @@ from urllib.parse import urlparse
 from datetime import datetime, timedelta
 from typing import Any
 
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.linear_model import LogisticRegression
-
 app = Flask(__name__)
 
 DB_NAME = "fake_news_history.db"
+
+
+def get_db_connection(*, row_factory: bool = False) -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_NAME, timeout=10)
+    if row_factory:
+        conn.row_factory = sqlite3.Row
+    return conn
 
 # -----------------------------
 # Database setup
 # -----------------------------
 def init_db() -> None:
-    conn = sqlite3.connect(DB_NAME)
+    conn = get_db_connection()
     cur = conn.cursor()
+    cur.execute("PRAGMA journal_mode=WAL")
+    cur.execute("PRAGMA busy_timeout = 10000")
     cur.execute(
         """
         CREATE TABLE IF NOT EXISTS analysis_history (
@@ -92,15 +98,38 @@ TRAINING_DATA = [
     ("Hidden agenda uncovered wake up before they silence this", 1),
 ]
 
-vectorizer = TfidfVectorizer(stop_words="english", ngram_range=(1, 2), max_features=5000)
-classifier = LogisticRegression(max_iter=1200)
+vectorizer = None
+classifier = None
+APP_READY = False
+ML_READY = False
 
 
 def train_demo_model() -> None:
+    global ML_READY, vectorizer, classifier
     texts = [text for text, _ in TRAINING_DATA]
     labels = [label for _, label in TRAINING_DATA]
-    X = vectorizer.fit_transform(texts)
-    classifier.fit(X, labels)
+    try:
+        from sklearn.feature_extraction.text import TfidfVectorizer
+        from sklearn.linear_model import LogisticRegression
+
+        vectorizer = TfidfVectorizer(stop_words="english", ngram_range=(1, 2), max_features=5000)
+        classifier = LogisticRegression(max_iter=1200)
+        X = vectorizer.fit_transform(texts)
+        classifier.fit(X, labels)
+        ML_READY = True
+    except Exception:
+        vectorizer = None
+        classifier = None
+        ML_READY = False
+
+
+def ensure_app_ready() -> None:
+    global APP_READY
+    if APP_READY:
+        return
+
+    init_db()
+    APP_READY = True
 
 
 # -----------------------------
@@ -227,6 +256,15 @@ def emotional_bias_score(text: str) -> float:
     return clamp(hits / 8.0)
 
 
+def heuristic_ml_probability(text: str) -> float:
+    lowered = text.lower()
+    fake_hits = sum(lowered.count(term) for term in SUSPICIOUS_PHRASES + PARTISAN_LOADED_WORDS)
+    real_hits = sum(lowered.count(term) for term in EVIDENCE_WORDS)
+    length_bonus = 0.08 if len(lowered.split()) < 45 else 0.0
+    score = 0.48 + min(fake_hits * 0.06, 0.32) - min(real_hits * 0.05, 0.28) + length_bonus
+    return clamp(score, 0.05, 0.95)
+
+
 def readability_risk(text: str) -> float:
     sentences = [s.strip() for s in re.split(r"[.!?]+", text) if s.strip()]
     words = re.findall(r"\b\w+\b", text)
@@ -244,8 +282,13 @@ def readability_risk(text: str) -> float:
 def get_ml_fake_probability(text: str) -> float:
     if not text.strip():
         return 0.5
-    X = vectorizer.transform([text])
-    return float(classifier.predict_proba(X)[0][1])
+    if not ML_READY:
+        return heuristic_ml_probability(text)
+    try:
+        X = vectorizer.transform([text])
+        return float(classifier.predict_proba(X)[0][1])
+    except Exception:
+        return heuristic_ml_probability(text)
 
 
 def get_risk_band(fake_score_pct: float) -> tuple[str, str, str]:
@@ -376,7 +419,7 @@ def analyze_news(headline: str, article_text: str, source_url: str) -> dict[str,
 
 
 def save_analysis(result: dict[str, Any]) -> None:
-    conn = sqlite3.connect(DB_NAME)
+    conn = get_db_connection()
     cur = conn.cursor()
     cur.execute(
         """
@@ -407,8 +450,7 @@ def save_analysis(result: dict[str, Any]) -> None:
 
 
 def fetch_history(limit: int = 10) -> list[dict[str, Any]]:
-    conn = sqlite3.connect(DB_NAME)
-    conn.row_factory = sqlite3.Row
+    conn = get_db_connection(row_factory=True)
     cur = conn.cursor()
     cur.execute(
         """
@@ -425,8 +467,7 @@ def fetch_history(limit: int = 10) -> list[dict[str, Any]]:
 
 
 def fetch_dashboard_stats() -> dict[str, Any]:
-    conn = sqlite3.connect(DB_NAME)
-    conn.row_factory = sqlite3.Row
+    conn = get_db_connection(row_factory=True)
     cur = conn.cursor()
 
     cur.execute("SELECT COUNT(*) AS total, AVG(fake_score) AS avg_score FROM analysis_history")
@@ -1004,6 +1045,17 @@ PAGE_TEMPLATE = """
             font-size: 0.84rem;
         }
 
+        .form-status {
+            min-height: 20px;
+            margin-top: 10px;
+            font-size: 0.8rem;
+            color: var(--text-muted);
+        }
+
+        .form-status.error {
+            color: var(--risk);
+        }
+
         @media (max-width: 1160px) {
             .app-shell {
                 grid-template-columns: 1fr;
@@ -1063,7 +1115,7 @@ PAGE_TEMPLATE = """
                     <span class="chip">Decision Intelligence</span>
                     <span class="chip">Misinformation Detection</span>
                 </div>
-                <div class="timestamp">{{ stats.recent_scans }} scans in the last 24 hours</div>
+                <div class="timestamp" id="timestamp">{{ stats.recent_scans }} scans in the last 24 hours</div>
             </section>
 
             <section class="hero">
@@ -1083,19 +1135,19 @@ PAGE_TEMPLATE = """
             <section class="stats">
                 <article class="stat">
                     <div class="stat-label">Total Scans</div>
-                    <div class="stat-value">{{ stats.total_scans }}</div>
+                    <div class="stat-value" id="stat-total">{{ stats.total_scans }}</div>
                 </article>
                 <article class="stat">
                     <div class="stat-label">Average Risk</div>
-                    <div class="stat-value">{{ stats.avg_fake_score }}%</div>
+                    <div class="stat-value" id="stat-avg">{{ stats.avg_fake_score }}%</div>
                 </article>
                 <article class="stat">
                     <div class="stat-label">High-Risk Share</div>
-                    <div class="stat-value">{{ stats.high_risk_rate }}%</div>
+                    <div class="stat-value" id="stat-high">{{ stats.high_risk_rate }}%</div>
                 </article>
                 <article class="stat">
                     <div class="stat-label">Scans (24h)</div>
-                    <div class="stat-value">{{ stats.recent_scans }}</div>
+                    <div class="stat-value" id="stat-recent">{{ stats.recent_scans }}</div>
                 </article>
             </section>
 
@@ -1106,7 +1158,7 @@ PAGE_TEMPLATE = """
                         <p class="panel-sub">Newsroom Input</p>
                     </div>
 
-                    <form method="POST" action="/">
+                    <form method="POST" action="/" id="analyzer-form">
                         <label for="headline">Headline</label>
                         <input type="text" id="headline" name="headline" required
                             placeholder="Paste headline"
@@ -1122,14 +1174,18 @@ PAGE_TEMPLATE = """
                             value="{{ request.form.get('source_url', '') }}">
 
                         <div class="btn-row">
-                            <button class="btn btn-primary" type="submit">Run Fake News Scan</button>
-                            <button class="btn btn-secondary" type="button" onclick="fillDemo()">Use Demo Example</button>
+                            <button class="btn btn-primary" id="scan-button" type="submit">Run Fake News Scan</button>
+                            <button class="btn btn-secondary" id="demo-button" type="button" onclick="fillDemo()">Use Demo Example</button>
                         </div>
                     </form>
+                    <div class="form-status" id="form-status"></div>
 
                     <div class="disclaimer">
                         Educational detector. Always verify critical claims with primary sources and trusted publishers.
                     </div>
+                    {% if error_message %}
+                        <div class="form-status error">{{ error_message }}</div>
+                    {% endif %}
                 </article>
 
                 <div class="stack">
@@ -1139,6 +1195,7 @@ PAGE_TEMPLATE = """
                             <p class="panel-sub">Analysis Thread</p>
                         </div>
 
+                        <div id="result-panel-body">
                         {% if result %}
                             <div class="chat-thread">
                                 <div class="bubble bubble-assistant">
@@ -1191,6 +1248,7 @@ PAGE_TEMPLATE = """
                         {% else %}
                             <p class="empty">No scan yet. Submit a story to generate a full fake-news risk report.</p>
                         {% endif %}
+                        </div>
                     </article>
 
                     <article class="panel chat-panel">
@@ -1199,6 +1257,7 @@ PAGE_TEMPLATE = """
                             <p class="panel-sub">Verification Checklist</p>
                         </div>
 
+                        <div id="verification-panel-body">
                         {% if result %}
                             <ul class="list">
                                 {% for step in result.verification_steps %}
@@ -1211,6 +1270,7 @@ PAGE_TEMPLATE = """
                                 primary-document validation, and claim-timeline checks.
                             </p>
                         {% endif %}
+                        </div>
                     </article>
                 </div>
             </section>
@@ -1220,6 +1280,7 @@ PAGE_TEMPLATE = """
                     <h2>Recent Scan History</h2>
                     <p class="panel-sub">Local Session Log</p>
                 </div>
+                <div id="history-list">
                 {% if history %}
                     {% for item in history %}
                         <div class="history-row">
@@ -1236,11 +1297,355 @@ PAGE_TEMPLATE = """
                 {% else %}
                     <p class="empty">No history yet.</p>
                 {% endif %}
+                </div>
             </section>
         </section>
     </main>
 
     <script>
+        const STORAGE_KEY = "pulseverify-history-v1";
+        const TRUSTED_DOMAINS = new Set([
+            "reuters.com", "apnews.com", "bbc.com", "bbc.co.uk", "npr.org", "nytimes.com",
+            "wsj.com", "theguardian.com", "cbsnews.com", "abcnews.go.com", "cnn.com",
+            "who.int", "cdc.gov", "nih.gov", "un.org"
+        ]);
+        const SUSPICIOUS_PHRASES = [
+            "you will not believe", "they do not want you to know", "they don't want you to know",
+            "one weird trick", "share before it gets deleted", "miracle cure", "hidden truth",
+            "mainstream media won't tell you", "wake up", "guaranteed proof",
+            "secret elites", "anonymous insiders", "100% proof", "shocking", "unbelievable"
+        ];
+        const PARTISAN_LOADED_WORDS = [
+            "traitor", "corrupt", "evil", "radical", "enemy",
+            "propaganda", "betrayal", "rigged", "brainwashed", "destroying"
+        ];
+        const EVIDENCE_WORDS = [
+            "according to", "reported by", "study", "data", "source", "official",
+            "document", "research", "agency", "court", "peer reviewed", "analysis", "statement"
+        ];
+
+        function clamp(value, low = 0, high = 1) {
+            return Math.max(low, Math.min(value, high));
+        }
+
+        function escapeHtml(value) {
+            return String(value)
+                .replace(/&/g, "&amp;")
+                .replace(/</g, "&lt;")
+                .replace(/>/g, "&gt;")
+                .replace(/"/g, "&quot;")
+                .replace(/'/g, "&#39;");
+        }
+
+        function setFormStatus(message, isError = false) {
+            const status = document.getElementById("form-status");
+            status.textContent = message;
+            status.classList.toggle("error", isError);
+        }
+
+        function setLoading(isLoading) {
+            document.getElementById("scan-button").disabled = isLoading;
+            document.getElementById("demo-button").disabled = isLoading;
+        }
+
+        function extractDomain(url) {
+            if (!url) return "";
+            try {
+                const normalized = url.startsWith("http://") || url.startsWith("https://") ? url : `https://${url}`;
+                return new URL(normalized).hostname.toLowerCase().replace(/^www\\./, "");
+            } catch {
+                return "";
+            }
+        }
+
+        function looksTrusted(domain) {
+            return Boolean(domain) && (domain.endsWith(".gov") || domain.endsWith(".edu") || TRUSTED_DOMAINS.has(domain));
+        }
+
+        function countMatches(text, phrases) {
+            const lowered = text.toLowerCase();
+            return phrases.filter((phrase) => lowered.includes(phrase));
+        }
+
+        function allCapsRatio(text) {
+            const letters = Array.from(text).filter((ch) => /[A-Za-z]/.test(ch));
+            if (!letters.length) return 0;
+            const caps = letters.filter((ch) => ch === ch.toUpperCase());
+            return caps.length / letters.length;
+        }
+
+        function excessivePunctuationScore(text) {
+            const drama = (text.match(/[!?]/g) || []).length;
+            return clamp(drama / 10);
+        }
+
+        function termStrength(text, terms, divisor) {
+            const lowered = text.toLowerCase();
+            const hits = terms.reduce((sum, term) => sum + (lowered.split(term).length - 1), 0);
+            return clamp(hits / divisor);
+        }
+
+        function readabilityRisk(text) {
+            const sentences = text.split(/[.!?]+/).map((s) => s.trim()).filter(Boolean);
+            const words = text.match(/\\b\\w+\\b/g) || [];
+            if (!sentences.length || !words.length) return 0.5;
+            const avgWords = words.length / sentences.length;
+            if (avgWords < 7) return 0.45;
+            if (avgWords > 35) return 0.40;
+            return 0.12;
+        }
+
+        function heuristicMlProbability(text) {
+            const lowered = text.toLowerCase();
+            const fakeHits = [...SUSPICIOUS_PHRASES, ...PARTISAN_LOADED_WORDS]
+                .reduce((sum, term) => sum + (lowered.split(term).length - 1), 0);
+            const realHits = EVIDENCE_WORDS
+                .reduce((sum, term) => sum + (lowered.split(term).length - 1), 0);
+            const lengthBonus = lowered.split(/\\s+/).filter(Boolean).length < 45 ? 0.08 : 0.0;
+            const score = 0.48 + Math.min(fakeHits * 0.06, 0.32) - Math.min(realHits * 0.05, 0.28) + lengthBonus;
+            return clamp(score, 0.05, 0.95);
+        }
+
+        function getRiskBand(fakeScorePct) {
+            if (fakeScorePct >= 70) return ["High Risk", "Likely Fake / Misleading", "risk-high"];
+            if (fakeScorePct >= 45) return ["Moderate Risk", "Unclear / Needs Verification", "risk-mid"];
+            return ["Low Risk", "Likely Credible", "risk-low"];
+        }
+
+        function analyzeNewsClient(headline, articleText, sourceUrl) {
+            const combinedText = `${headline} ${articleText}`.trim();
+            const domain = extractDomain(sourceUrl);
+            const mlProb = heuristicMlProbability(combinedText);
+            const suspiciousHits = countMatches(combinedText, SUSPICIOUS_PHRASES);
+            const capsRatio = allCapsRatio(headline);
+            const punctuationScore = excessivePunctuationScore(`${headline} ${articleText}`);
+            const evidenceScore = termStrength(articleText, EVIDENCE_WORDS, 8);
+            const biasScore = termStrength(combinedText, PARTISAN_LOADED_WORDS, 8);
+            const readability = readabilityRisk(articleText);
+            const trustedDomain = looksTrusted(domain);
+            const usesHttps = sourceUrl ? sourceUrl.startsWith("https://") : false;
+
+            const redFlags = [];
+            const positiveSignals = [];
+
+            if (suspiciousHits.length) redFlags.push(`Sensational phrase patterns detected: ${suspiciousHits.slice(0, 4).join(", ")}`);
+            if (capsRatio > 0.33) redFlags.push("Headline uses excessive ALL CAPS for emphasis");
+            if (punctuationScore > 0.4) redFlags.push("Heavy dramatic punctuation can indicate clickbait framing");
+            if (evidenceScore < 0.25) redFlags.push("Weak sourcing language: claims appear under-cited");
+            if (biasScore > 0.35) redFlags.push("Emotionally or politically loaded wording is elevated");
+            if (sourceUrl && !trustedDomain) redFlags.push("Source domain is not in trusted baseline list");
+            if (sourceUrl && !usesHttps) redFlags.push("Source URL does not use HTTPS");
+
+            if (evidenceScore >= 0.35) positiveSignals.push("Article includes attribution/evidence-style language");
+            if (trustedDomain) positiveSignals.push(`Source domain has strong institutional trust signals (${domain})`);
+            if (capsRatio < 0.15 && punctuationScore < 0.20) positiveSignals.push("Tone appears less sensational (limited caps/punctuation abuse)");
+
+            let sourceRisk = 0.20;
+            if (sourceUrl) {
+                sourceRisk = trustedDomain ? 0.06 : 0.38;
+                if (!usesHttps) sourceRisk += 0.08;
+            }
+            sourceRisk = clamp(sourceRisk);
+
+            const styleRisk = clamp(0.30 * punctuationScore + 0.35 * capsRatio + 0.35 * readability);
+            const claimRisk = clamp(1 - evidenceScore);
+            const suspiciousRisk = clamp(Math.min(suspiciousHits.length, 6) / 6);
+            const weightedRule = (
+                0.28 * suspiciousRisk +
+                0.25 * claimRisk +
+                0.20 * sourceRisk +
+                0.15 * styleRisk +
+                0.12 * biasScore
+            );
+            const finalScore = clamp((0.62 * mlProb) + (0.38 * weightedRule));
+            const fakeScore = Math.round(finalScore * 10000) / 100;
+            const [riskBand, predictedLabel, riskClass] = getRiskBand(fakeScore);
+            const signalAlignment = Math.abs(mlProb - weightedRule);
+            const confidence = Math.round(clamp((Math.abs(finalScore - 0.5) * 2.0) + (0.15 * (1 - signalAlignment))) * 10000) / 100;
+
+            const verificationSteps = [
+                "Cross-check key claim with at least two independent, high-credibility outlets.",
+                "Locate primary source documents (official reports, filings, or datasets).",
+                "Verify publication date, author identity, and whether headline matches article body."
+            ];
+            if (sourceUrl && !trustedDomain) verificationSteps.unshift("Treat source as unverified until corroborated by established publishers.");
+            if (evidenceScore < 0.25) verificationSteps.unshift("Look for missing citations: claims without named sources should be considered tentative.");
+
+            return {
+                headline,
+                article_text: articleText,
+                source_url: sourceUrl,
+                domain,
+                predicted_label: predictedLabel,
+                risk_band: riskBand,
+                risk_class: riskClass,
+                fake_score: fakeScore,
+                confidence,
+                red_flags: redFlags.length ? redFlags : ["No major red flags detected by current heuristics."],
+                positive_signals: positiveSignals.length ? positiveSignals : ["No strong credibility signals detected."],
+                breakdown: {
+                    "ML Pattern Risk": Math.round(mlProb * 1000) / 10,
+                    "Source Credibility Risk": Math.round(sourceRisk * 1000) / 10,
+                    "Evidence Weakness Risk": Math.round(claimRisk * 1000) / 10,
+                    "Style/Sensational Risk": Math.round(styleRisk * 1000) / 10,
+                    "Bias/Emotion Risk": Math.round(biasScore * 1000) / 10
+                },
+                verification_steps: verificationSteps.slice(0, 4),
+                explanation: `Composite score blends heuristic language patterns (${mlProb.toFixed(2)}) and forensic rule signals (${weightedRule.toFixed(2)}). Evidence strength=${evidenceScore >= 0.35 ? "high" : "low"}, source trust=${trustedDomain ? "strong" : domain ? "unverified" : "not supplied"}, sensationality=${(suspiciousRisk > 0.35 || styleRisk > 0.35) ? "elevated" : "controlled"}.`
+            };
+        }
+
+        function loadStoredHistory() {
+            try {
+                return JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
+            } catch {
+                return [];
+            }
+        }
+
+        function saveStoredHistory(history) {
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(history.slice(0, 10)));
+        }
+
+        function buildStats(history) {
+            const total = history.length;
+            const avg = total ? (history.reduce((sum, item) => sum + Number(item.fake_score || 0), 0) / total) : 0;
+            const high = total ? (history.filter((item) => Number(item.fake_score) >= 70).length / total) * 100 : 0;
+            return {
+                total_scans: total,
+                avg_fake_score: Math.round(avg * 10) / 10,
+                high_risk_rate: Math.round(high * 10) / 10,
+                recent_scans: total
+            };
+        }
+
+        function renderResult(result) {
+            const resultPanel = document.getElementById("result-panel-body");
+            const verificationPanel = document.getElementById("verification-panel-body");
+
+            const breakdownHtml = Object.entries(result.breakdown).map(([metric, val]) => `
+                <div class="bar-row">
+                    <div class="bar-head"><span>${escapeHtml(metric)}</span><span>${escapeHtml(val)}%</span></div>
+                    <div class="bar-track"><div class="bar-fill" style="width: ${Number(val)}%"></div></div>
+                </div>
+            `).join("");
+
+            const redFlagsHtml = result.red_flags.map((flag) => `<li>${escapeHtml(flag)}</li>`).join("");
+            const positiveSignalsHtml = result.positive_signals.map((signal) => `<li>${escapeHtml(signal)}</li>`).join("");
+            const verificationHtml = result.verification_steps.map((step) => `<li>${escapeHtml(step)}</li>`).join("");
+
+            resultPanel.innerHTML = `
+                <div class="chat-thread">
+                    <div class="bubble bubble-assistant">
+                        <span class="bubble-title">Assistant Summary</span>
+                        <span class="risk-pill ${escapeHtml(result.risk_class)}">${escapeHtml(result.risk_band)}</span>
+                        <div class="score-wrap">
+                            <div class="score-ring" style="--score: ${Number(result.fake_score)};">
+                                <div class="score-inner">
+                                    <div class="score-val">${escapeHtml(result.fake_score)}%</div>
+                                    <div class="score-label">fake risk</div>
+                                </div>
+                            </div>
+                            <div class="meta">
+                                <strong>${escapeHtml(result.predicted_label)}</strong><br>
+                                Confidence: <strong>${escapeHtml(result.confidence)}%</strong><br>
+                                Source: <strong>${escapeHtml(result.domain || "Not provided")}</strong><br>
+                                ${escapeHtml(result.explanation)}
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="bubble bubble-system">
+                        <span class="bubble-title">Why It Was Flagged</span>
+                        <div class="section-title">Risk Breakdown</div>
+                        ${breakdownHtml}
+                    </div>
+
+                    <div class="bubble bubble-assistant">
+                        <span class="bubble-title">Editorial Signals</span>
+                        <div class="section-title">Red Flags</div>
+                        <ul class="list">${redFlagsHtml}</ul>
+                        <div class="section-title">Positive Signals</div>
+                        <ul class="list">${positiveSignalsHtml}</ul>
+                    </div>
+                </div>
+            `;
+
+            verificationPanel.innerHTML = `<ul class="list">${verificationHtml}</ul>`;
+        }
+
+        function renderHistory(history) {
+            const historyList = document.getElementById("history-list");
+            if (!history.length) {
+                historyList.innerHTML = '<p class="empty">No history yet.</p>';
+                return;
+            }
+
+            historyList.innerHTML = history.map((item) => `
+                <div class="history-row">
+                    <div class="history-top">
+                        <span>${escapeHtml(item.headline)}</span>
+                        <span>${escapeHtml(item.fake_score)}%</span>
+                    </div>
+                    <div class="history-meta">
+                        ${escapeHtml(item.risk_band)} | ${escapeHtml(item.predicted_label)} | Confidence ${escapeHtml(item.confidence)}% |
+                        ${escapeHtml(item.source_domain || "source n/a")} | ${escapeHtml(item.created_at)}
+                    </div>
+                </div>
+            `).join("");
+        }
+
+        function renderStats(stats) {
+            document.getElementById("stat-total").textContent = stats.total_scans;
+            document.getElementById("stat-avg").textContent = `${stats.avg_fake_score}%`;
+            document.getElementById("stat-high").textContent = `${stats.high_risk_rate}%`;
+            document.getElementById("stat-recent").textContent = stats.recent_scans;
+            document.getElementById("timestamp").textContent = `${stats.recent_scans} scans in the last 24 hours`;
+        }
+
+        function refreshHistoryAndStats() {
+            const history = loadStoredHistory();
+            renderHistory(history);
+            renderStats(buildStats(history));
+        }
+
+        function submitAnalysis() {
+            const headline = document.getElementById("headline").value.trim();
+            const articleText = document.getElementById("article_text").value.trim();
+            const sourceUrl = document.getElementById("source_url").value.trim();
+
+            if (!headline || !articleText) {
+                setFormStatus("Headline and article text are required.", true);
+                return;
+            }
+
+            setLoading(true);
+            setFormStatus("Analyzing story...");
+
+            try {
+                const payload = analyzeNewsClient(headline, articleText, sourceUrl);
+                renderResult(payload);
+
+                const history = loadStoredHistory();
+                history.unshift({
+                    headline: payload.headline,
+                    source_domain: payload.domain,
+                    predicted_label: payload.predicted_label,
+                    risk_band: payload.risk_band,
+                    fake_score: payload.fake_score,
+                    confidence: payload.confidence,
+                    created_at: new Date().toLocaleString()
+                });
+                saveStoredHistory(history);
+                refreshHistoryAndStats();
+                setFormStatus("Analysis complete.");
+            } catch (error) {
+                setFormStatus(error.message || "Analysis failed.", true);
+            } finally {
+                setLoading(false);
+            }
+        }
+
         function fillDemo() {
             const headline = "BREAKING: Secret cure hidden by mainstream media shocks everyone!!!";
             const article = "A viral post claims a miracle cure was discovered overnight. " +
@@ -1251,7 +1656,15 @@ PAGE_TEMPLATE = """
             document.getElementById("headline").value = headline;
             document.getElementById("article_text").value = article;
             document.getElementById("source_url").value = url;
+            submitAnalysis();
         }
+
+        document.getElementById("analyzer-form").addEventListener("submit", function(event) {
+            event.preventDefault();
+            submitAnalysis();
+        });
+
+        refreshHistoryAndStats();
     </script>
 </body>
 </html>
@@ -1263,52 +1676,73 @@ PAGE_TEMPLATE = """
 # -----------------------------
 @app.route("/", methods=["GET", "POST"])
 def index():
+    ensure_app_ready()
     result = None
+    error_message = None
 
-    if request.method == "POST":
-        headline = request.form.get("headline", "").strip()
-        article_text = request.form.get("article_text", "").strip()
-        source_url = request.form.get("source_url", "").strip()
+    try:
+        if request.method == "POST":
+            headline = request.form.get("headline", "").strip()
+            article_text = request.form.get("article_text", "").strip()
+            source_url = request.form.get("source_url", "").strip()
 
-        if headline and article_text:
-            result = analyze_news(headline, article_text, source_url)
-            save_analysis(result)
+            if headline and article_text:
+                result = analyze_news(headline, article_text, source_url)
+                save_analysis(result)
 
-    history = fetch_history()
-    stats = fetch_dashboard_stats()
+        history = fetch_history()
+        stats = fetch_dashboard_stats()
+    except Exception as exc:
+        history = []
+        stats = {
+            "total_scans": 0,
+            "avg_fake_score": 0,
+            "high_risk_rate": 0,
+            "recent_scans": 0,
+        }
+        error_message = str(exc)
+
     return render_template_string(
         PAGE_TEMPLATE,
         result=result,
         history=history,
         stats=stats,
+        error_message=error_message,
         request=request,
     )
 
 
 @app.route("/api/analyze", methods=["POST"])
 def api_analyze():
-    data = request.get_json(force=True)
-    headline = data.get("headline", "").strip()
-    article_text = data.get("article_text", "").strip()
-    source_url = data.get("source_url", "").strip()
+    ensure_app_ready()
+    try:
+        data = request.get_json(force=True, silent=False)
+        headline = data.get("headline", "").strip()
+        article_text = data.get("article_text", "").strip()
+        source_url = data.get("source_url", "").strip()
 
-    if not headline or not article_text:
-        return jsonify({"error": "headline and article_text are required"}), 400
+        if not headline or not article_text:
+            return jsonify({"error": "headline and article_text are required"}), 400
 
-    result = analyze_news(headline, article_text, source_url)
-    save_analysis(result)
-    return jsonify(result)
+        result = analyze_news(headline, article_text, source_url)
+        save_analysis(result)
+        return jsonify(result)
+    except Exception as exc:
+        return jsonify({"error": f"Analysis failed: {exc}"}), 500
 
 
 @app.route("/api/history", methods=["GET"])
 def api_history():
-    return jsonify({"history": fetch_history(), "stats": fetch_dashboard_stats()})
+    ensure_app_ready()
+    try:
+        return jsonify({"history": fetch_history(), "stats": fetch_dashboard_stats()})
+    except Exception as exc:
+        return jsonify({"error": f"History failed: {exc}"}), 500
 
 
 # -----------------------------
 # App entry
 # -----------------------------
 if __name__ == "__main__":
-    init_db()
-    train_demo_model()
+    ensure_app_ready()
     app.run(debug=True)
